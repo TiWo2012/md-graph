@@ -14,6 +14,7 @@ import math
 import random
 import re
 import shutil
+import subprocess
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +25,8 @@ from typing import Dict, List, Set, Tuple
 
 WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
 MDLINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+WIKILINK_FULL_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]+)?\]\]")
+SHIFT_MASK = 0x0001
 
 
 @dataclass
@@ -46,11 +49,13 @@ class MarkdownGraphApp:
 
         self.width = 1200
         self.height = 760
-        self.bg = "#0f1116"
-        self.node_color = "#5e81ac"
-        self.node_stroke = "#88c0d0"
-        self.edge_color = "#384152"
-        self.text_color = "#d8dee9"
+        self.bg = "#0b1220"
+        self.node_color = "#7cb7ff"
+        self.node_stroke = "#c4e2ff"
+        self.node_active_color = "#9ad79f"
+        self.edge_color = "#3a516e"
+        self.edge_active_color = "#86d39f"
+        self.text_color = "#e8f0fb"
 
         root.title("Markdown Graph")
         root.configure(bg=self.bg)
@@ -61,25 +66,42 @@ class MarkdownGraphApp:
         self.canvas = tk.Canvas(self.main_frame, width=self.width, height=self.height, bg=self.bg, highlightthickness=0)
         self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        self.preview_bg = "#151922"
-        self.preview_header_fg = "#e5e9f0"
-        self.preview_text_fg = "#d8dee9"
+        self.preview_bg = "#111a2b"
+        self.preview_header_fg = "#f2f7ff"
+        self.preview_text_fg = "#dce9f8"
         self.preview_box_width = 360
         self.preview_rect_item: int | None = None
         self.preview_title_item: int | None = None
-        self.preview_body_item: int | None = None
         self.preview_close_item: int | None = None
         self.preview_close_bounds: tuple[float, float, float, float] | None = None
         self.preview_visible = False
         self.preview_node_key: str | None = None
         self.preview_content = ""
+        self.preview_link_tag_to_key: dict[str, str] = {}
+        self.preview_text_widget = tk.Text(
+            self.main_frame,
+            bg=self.preview_bg,
+            fg=self.preview_text_fg,
+            insertbackground=self.preview_text_fg,
+            relief=tk.FLAT,
+            wrap=tk.WORD,
+            padx=8,
+            pady=6,
+            font=("Helvetica", 10),
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground="#253753",
+            highlightcolor="#3f7cbf",
+            cursor="xterm",
+        )
+        self.preview_text_widget.bind("<Control-Button-1>", self._on_preview_ctrl_click)
 
         self.status_var = tk.StringVar(value="Ready")
         self.status_label = tk.Label(
             root,
             textvariable=self.status_var,
             bg=self.bg,
-            fg="#9aa4b2",
+            fg="#9fb3ca",
             anchor="e",
             justify=tk.RIGHT,
             padx=10,
@@ -88,22 +110,30 @@ class MarkdownGraphApp:
         )
         self.status_label.pack(side=tk.BOTTOM, fill=tk.X)
 
-        self.radius = 14
+        self.radius = 15
+        self.min_node_scale = 0.75
+        self.max_node_scale = 1.9
+        self.min_out_degree = 0
+        self.max_out_degree = 0
         self.centering_strength = 0.002
-        self.repulsion_strength = 7000.0
-        self.spring_strength = 0.012
-        self.spring_length = 120.0
+        self.repulsion_strength = 4200.0
+        self.spring_strength = 0.02
+        self.spring_length = 105.0
         self.drag = 0.86
-        self.damping_strength = 0.08
+        self.damping_strength = 0.16
         self.max_speed = 8.0
         self.dt = 1.0
         self.sim_steps_per_frame = 8
         self.rescan_interval_ms = 5000
         self.max_force = 250.0
+        self.links_visible = True
 
         self.node_items: Dict[str, int] = {}
         self.text_items: Dict[str, int] = {}
         self.edge_items: Dict[Tuple[str, str], int] = {}
+        self.bg_dot_items: List[int] = []
+        self.bg_dot_color = "#1d2b42"
+        self.bg_dot_world_step = 90.0
 
         self.selected_node: str | None = None
         self.press_node: str | None = None
@@ -122,6 +152,7 @@ class MarkdownGraphApp:
         self.pan_origin = (self.pan_x, self.pan_y)
 
         self._init_positions()
+        self._refresh_degree_range()
         self._build_scene()
 
         self.canvas.bind("<ButtonPress-1>", self._on_press)
@@ -140,6 +171,11 @@ class MarkdownGraphApp:
         self.canvas.bind("<Configure>", self._on_resize)
 
         self.root.after(self.rescan_interval_ms, self._rescan_graph)
+        self.root.bind("<l>", self._toggle_links_visibility)
+        self.root.bind("<L>", self._toggle_links_visibility)
+        self.status_var.set(
+            "Ready | Shift-click node: open in Neovide | Double-click: preview | Ctrl-click link: open note | Press L: toggle links"
+        )
         self._tick()
 
     def _world_to_screen(self, x: float, y: float) -> tuple[float, float]:
@@ -160,19 +196,39 @@ class MarkdownGraphApp:
             n.pos[0] = random.uniform(-200, 200)
             n.pos[1] = random.uniform(-150, 150)
 
+    def _refresh_degree_range(self) -> None:
+        if not self.nodes:
+            self.min_out_degree = 0
+            self.max_out_degree = 0
+            return
+        degrees = [len(n.links) for n in self.nodes]
+        self.min_out_degree = min(degrees)
+        self.max_out_degree = max(degrees)
+
+    def _node_world_radius(self, node: Node) -> float:
+        deg = len(node.links)
+        if self.max_out_degree == self.min_out_degree:
+            scale = 1.0
+        else:
+            t = (deg - self.min_out_degree) / (self.max_out_degree - self.min_out_degree)
+            scale = self.min_node_scale + (self.max_node_scale - self.min_node_scale) * t
+        return max(6.0, self.radius * scale)
+
     def _build_scene(self) -> None:
         for src in self.nodes:
             for dst in src.links:
                 if dst not in self.graph:
                     continue
-                a, b = sorted((src.key, dst))
-                if (a, b) not in self.edge_items:
-                    line = self.canvas.create_line(0, 0, 0, 0, fill=self.edge_color, width=1)
-                    self.edge_items[(a, b)] = line
+                key = (src.key, dst)
+                if key not in self.edge_items:
+                    line = self.canvas.create_line(
+                        0, 0, 0, 0, fill=self.edge_color, width=1.4, arrow=tk.LAST, arrowshape=(11, 12, 4)
+                    )
+                    self.edge_items[key] = line
 
         for n in self.nodes:
-            circle = self.canvas.create_oval(0, 0, 0, 0, fill=self.node_color, outline=self.node_stroke, width=1)
-            text = self.canvas.create_text(0, 0, text=n.label, fill=self.text_color, font=("Helvetica", 10))
+            circle = self.canvas.create_oval(0, 0, 0, 0, fill=self.node_color, outline=self.node_stroke, width=1.6)
+            text = self.canvas.create_text(0, 0, text=n.label, fill=self.text_color, font=("Helvetica", 10, "bold"))
             self.node_items[n.key] = circle
             self.text_items[n.key] = text
 
@@ -209,6 +265,11 @@ class MarkdownGraphApp:
         if nearest is None:
             self.status_var.set(f"Click: no node at ({event.x}, {event.y})")
         else:
+            if event.state & SHIFT_MASK:
+                self._open_node_in_neovide(nearest)
+                self.selected_node = None
+                self.press_node = None
+                return
             self.status_var.set(f"Click: {nearest}")
 
     def _on_release(self, event: tk.Event) -> None:
@@ -224,6 +285,22 @@ class MarkdownGraphApp:
             self.status_var.set(f"Double-click: {key}")
         else:
             self.status_var.set(f"Double-click: no node at ({event.x}, {event.y})")
+
+    def _on_preview_ctrl_click(self, event: tk.Event) -> str | None:
+        index = self.preview_text_widget.index(f"@{event.x},{event.y}")
+        for tag in self.preview_text_widget.tag_names(index):
+            key = self.preview_link_tag_to_key.get(tag)
+            if key is None:
+                continue
+            if key not in self.graph:
+                self.status_var.set(f"Ctrl-click link: note not found ({key})")
+                return "break"
+            self._open_preview(key)
+            self._center_on_node(key)
+            self.status_var.set(f"Opened linked note: {key}")
+            return "break"
+        self.status_var.set("Ctrl-click: no link at cursor")
+        return None
 
     def _handle_preview_close_click(self, sx: float, sy: float) -> bool:
         if not self.preview_visible or self.preview_close_bounds is None:
@@ -255,14 +332,14 @@ class MarkdownGraphApp:
 
     def _find_node_at_screen(self, sx: float, sy: float) -> str | None:
         nearest = None
-        screen_r = max(6.0, self.radius * self.zoom)
-        nearest_d2 = (screen_r * 2.5) ** 2
+        nearest_d2 = float("inf")
         for n in self.nodes:
             nx, ny = self._world_to_screen(n.pos[0], n.pos[1])
+            screen_r = max(6.0, self._node_world_radius(n) * self.zoom)
             dx = nx - sx
             dy = ny - sy
             d2 = dx * dx + dy * dy
-            if d2 < nearest_d2:
+            if d2 <= (screen_r * 2.0) ** 2 and d2 < nearest_d2:
                 nearest_d2 = d2
                 nearest = n.key
         return nearest
@@ -272,14 +349,85 @@ class MarkdownGraphApp:
             self.preview_visible = False
             self.preview_node_key = None
             self.preview_content = ""
+            self.preview_text_widget.place_forget()
             self.status_var.set(f"Preview hidden: {key}")
             return
 
+        self._open_preview(key)
+        self.status_var.set(f"Preview shown: {key}")
+
+    def _open_preview(self, key: str) -> None:
         node = self.graph[key]
         self.preview_content = self._load_note_preview(node)
         self.preview_visible = True
         self.preview_node_key = key
-        self.status_var.set(f"Preview shown: {key}")
+        self._render_preview_text(self.preview_content)
+
+    def _open_node_in_neovide(self, key: str) -> None:
+        node = self.graph[key]
+        path = node.source_path
+        if path is None or not path.exists():
+            self.status_var.set(f"Shift-click: no source file for {key}")
+            return
+        neovide_bin = shutil.which("neovide")
+        if neovide_bin is None:
+            self.status_var.set("Shift-click: 'neovide' not found in PATH")
+            return
+        try:
+            subprocess.Popen([neovide_bin, str(path)], cwd=str(self.folder))
+        except OSError as exc:
+            self.status_var.set(f"Shift-click: failed to open {path.name} ({exc})")
+            return
+        self.status_var.set(f"Opened in Neovide: {path.name}")
+
+    def _resolve_preview_link_target(self, target: str) -> str | None:
+        raw = target.strip()
+        if not raw:
+            return None
+        if raw.startswith("http://") or raw.startswith("https://"):
+            return None
+        return normalize_note_name(raw.split("#")[0])
+
+    def _render_preview_text(self, content: str) -> None:
+        self.preview_text_widget.config(state=tk.NORMAL)
+        self.preview_text_widget.delete("1.0", tk.END)
+        self.preview_text_widget.insert("1.0", content)
+
+        for tag in list(self.preview_link_tag_to_key):
+            self.preview_text_widget.tag_delete(tag)
+        self.preview_link_tag_to_key.clear()
+
+        link_idx = 0
+        for m in WIKILINK_FULL_RE.finditer(content):
+            target = self._resolve_preview_link_target(m.group(1))
+            if not target:
+                continue
+            tag = f"preview_link_{link_idx}"
+            link_idx += 1
+            start = f"1.0+{m.start()}c"
+            end = f"1.0+{m.end()}c"
+            self.preview_text_widget.tag_add(tag, start, end)
+            self.preview_text_widget.tag_config(tag, foreground="#88c0d0", underline=True)
+            self.preview_link_tag_to_key[tag] = target
+
+        for m in MDLINK_RE.finditer(content):
+            target = self._resolve_preview_link_target(m.group(1))
+            if not target:
+                continue
+            tag = f"preview_link_{link_idx}"
+            link_idx += 1
+            start = f"1.0+{m.start()}c"
+            end = f"1.0+{m.end()}c"
+            self.preview_text_widget.tag_add(tag, start, end)
+            self.preview_text_widget.tag_config(tag, foreground="#88c0d0", underline=True)
+            self.preview_link_tag_to_key[tag] = target
+
+        self.preview_text_widget.config(state=tk.DISABLED)
+
+    def _center_on_node(self, key: str) -> None:
+        node = self.graph[key]
+        self.pan_x = self.width / 2 - node.pos[0] * self.zoom
+        self.pan_y = self.height / 2 - node.pos[1] * self.zoom
 
     def _load_note_preview(self, node: Node) -> str:
         path = node.source_path
@@ -322,6 +470,11 @@ class MarkdownGraphApp:
         self._redraw()
         self.root.after(16, self._tick)
 
+    def _toggle_links_visibility(self, _event: tk.Event | None = None) -> None:
+        self.links_visible = not self.links_visible
+        state = "shown" if self.links_visible else "hidden"
+        self.status_var.set(f"Links {state} | Press L to toggle")
+
     def _rescan_graph(self) -> None:
         self.root.after(self.rescan_interval_ms, self._rescan_graph)
         new_graph = load_graph(self.folder)
@@ -338,23 +491,26 @@ class MarkdownGraphApp:
         self.graph = new_graph
         self.nodes = list(new_graph.values())
         self.node_index = {n.key: i for i, n in enumerate(self.nodes)}
+        self._refresh_degree_range()
         if self.selected_node not in self.graph:
             self.selected_node = None
         if self.preview_node_key not in self.graph:
             self.preview_visible = False
             self.preview_node_key = None
             self.preview_content = ""
+            self.preview_text_widget.place_forget()
         elif self.preview_visible and self.preview_node_key is not None:
             self.preview_content = self._load_note_preview(self.graph[self.preview_node_key])
+            self._render_preview_text(self.preview_content)
 
         self.canvas.delete("all")
         self.node_items.clear()
         self.text_items.clear()
         self.edge_items.clear()
+        self.bg_dot_items.clear()
         # Canvas item IDs are invalid after delete("all"), so force recreation.
         self.preview_rect_item = None
         self.preview_title_item = None
-        self.preview_body_item = None
         self.preview_close_item = None
         self.preview_close_bounds = None
         self._build_scene()
@@ -431,24 +587,92 @@ class MarkdownGraphApp:
             node.pos[1] += node.vel[1]
 
     def _redraw(self) -> None:
-        edge_width = max(1.0, min(2.2, self.zoom))
-        node_r = max(6.0, self.radius * self.zoom)
+        edge_width = max(1.0, min(2.4, self.zoom * 1.2))
+        node_world_radius = {node.key: self._node_world_radius(node) for node in self.nodes}
+        active_key = self.preview_node_key if self.preview_visible else None
+        self._draw_background_pattern()
 
-        for (a, b), line_id in self.edge_items.items():
-            na = self.graph[a]
-            nb = self.graph[b]
+        for (src, dst), line_id in self.edge_items.items():
+            na = self.graph[src]
+            nb = self.graph[dst]
             ax, ay = self._world_to_screen(na.pos[0], na.pos[1])
             bx, by = self._world_to_screen(nb.pos[0], nb.pos[1])
-            self.canvas.coords(line_id, ax, ay, bx, by)
-            self.canvas.itemconfig(line_id, width=edge_width)
+            dx = bx - ax
+            dy = by - ay
+            dist = math.hypot(dx, dy)
+            if dist > 0.001:
+                ux = dx / dist
+                uy = dy / dist
+                src_pad = max(6.0, node_world_radius[src] * self.zoom) * 0.9
+                dst_pad = max(6.0, node_world_radius[dst] * self.zoom) * 0.9
+                sx = ax + ux * src_pad
+                sy = ay + uy * src_pad
+                ex = bx - ux * dst_pad
+                ey = by - uy * dst_pad
+            else:
+                sx, sy, ex, ey = ax, ay, bx, by
+            self.canvas.coords(line_id, sx, sy, ex, ey)
+            is_active = active_key is not None and src == active_key
+            self.canvas.itemconfig(
+                line_id,
+                width=(edge_width + 0.4 if is_active else edge_width),
+                fill=(self.edge_active_color if is_active else self.edge_color),
+                arrowshape=(max(8, int(10 * self.zoom)), max(9, int(11 * self.zoom)), max(3, int(4 * self.zoom))),
+            )
+            self.canvas.itemconfig(line_id, state=(tk.NORMAL if self.links_visible else tk.HIDDEN))
 
         for node in self.nodes:
             x, y = self._world_to_screen(node.pos[0], node.pos[1])
-            r = node_r
+            r = max(6.0, node_world_radius[node.key] * self.zoom)
             self.canvas.coords(self.node_items[node.key], x - r, y - r, x + r, y + r)
             self.canvas.coords(self.text_items[node.key], x, y + r + 12)
+            is_active = active_key is not None and node.key == active_key
+            self.canvas.itemconfig(
+                self.node_items[node.key],
+                fill=(self.node_active_color if is_active else self.node_color),
+                width=(2.2 if is_active else 1.6),
+            )
+            self.canvas.itemconfig(self.text_items[node.key], fill=self.text_color)
 
         self._draw_preview_overlay()
+
+    def _draw_background_pattern(self) -> None:
+        min_wx, min_wy = self._screen_to_world(0, 0)
+        max_wx, max_wy = self._screen_to_world(self.width, self.height)
+        if min_wx > max_wx:
+            min_wx, max_wx = max_wx, min_wx
+        if min_wy > max_wy:
+            min_wy, max_wy = max_wy, min_wy
+
+        step = self.bg_dot_world_step
+        ix0 = math.floor(min_wx / step) - 1
+        ix1 = math.ceil(max_wx / step) + 1
+        iy0 = math.floor(min_wy / step) - 1
+        iy1 = math.ceil(max_wy / step) + 1
+
+        points: List[tuple[float, float]] = []
+        for ix in range(ix0, ix1 + 1):
+            wx = ix * step
+            for iy in range(iy0, iy1 + 1):
+                wy = iy * step
+                sx, sy = self._world_to_screen(wx, wy)
+                if -20 <= sx <= self.width + 20 and -20 <= sy <= self.height + 20:
+                    points.append((sx, sy))
+
+        dot_r = max(1.0, min(2.0, 1.0 + self.zoom * 0.2))
+        while len(self.bg_dot_items) < len(points):
+            self.bg_dot_items.append(
+                self.canvas.create_oval(0, 0, 0, 0, fill=self.bg_dot_color, outline="", width=0)
+            )
+
+        for i, (sx, sy) in enumerate(points):
+            dot_id = self.bg_dot_items[i]
+            self.canvas.coords(dot_id, sx - dot_r, sy - dot_r, sx + dot_r, sy + dot_r)
+            self.canvas.itemconfig(dot_id, state=tk.NORMAL)
+            self.canvas.tag_lower(dot_id)
+
+        for i in range(len(points), len(self.bg_dot_items)):
+            self.canvas.itemconfig(self.bg_dot_items[i], state=tk.HIDDEN)
 
     def _draw_preview_overlay(self) -> None:
         margin = 12
@@ -462,16 +686,15 @@ class MarkdownGraphApp:
                 self.canvas.itemconfig(self.preview_rect_item, state=tk.HIDDEN)
             if self.preview_title_item is not None:
                 self.canvas.itemconfig(self.preview_title_item, state=tk.HIDDEN)
-            if self.preview_body_item is not None:
-                self.canvas.itemconfig(self.preview_body_item, state=tk.HIDDEN)
             if self.preview_close_item is not None:
                 self.canvas.itemconfig(self.preview_close_item, state=tk.HIDDEN)
             self.preview_close_bounds = None
+            self.preview_text_widget.place_forget()
             return
 
         if self.preview_rect_item is None:
             self.preview_rect_item = self.canvas.create_rectangle(
-                left, top, right, bottom, fill=self.preview_bg, outline="#2b3444", width=1
+                left, top, right, bottom, fill=self.preview_bg, outline="#2f4b70", width=1
             )
         else:
             self.canvas.coords(self.preview_rect_item, left, top, right, bottom)
@@ -491,25 +714,12 @@ class MarkdownGraphApp:
             self.canvas.coords(self.preview_title_item, left + 12, top + 12)
             self.canvas.itemconfig(self.preview_title_item, text=title, state=tk.NORMAL)
 
-        body_text = self.preview_content
-        if self.preview_body_item is None:
-            self.preview_body_item = self.canvas.create_text(
-                left + 12,
-                top + 40,
-                anchor="nw",
-                text=body_text,
-                fill=self.preview_text_fg,
-                font=("Helvetica", 10),
-                width=max(120, self.preview_box_width - 24),
-            )
-        else:
-            self.canvas.coords(self.preview_body_item, left + 12, top + 40)
-            self.canvas.itemconfig(
-                self.preview_body_item,
-                text=body_text,
-                width=max(120, self.preview_box_width - 24),
-                state=tk.NORMAL,
-            )
+        text_left = left + 10
+        text_top = top + 34
+        text_width = max(120, self.preview_box_width - 20)
+        text_height = max(80, (bottom - top) - 44)
+        self.preview_text_widget.place(x=text_left, y=text_top, width=text_width, height=text_height)
+        self.preview_text_widget.lift()
 
         close_x = right - 16
         close_y = top + 14
@@ -529,7 +739,6 @@ class MarkdownGraphApp:
 
         self.canvas.tag_raise(self.preview_rect_item)
         self.canvas.tag_raise(self.preview_title_item)
-        self.canvas.tag_raise(self.preview_body_item)
         self.canvas.tag_raise(self.preview_close_item)
 
 
