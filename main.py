@@ -115,13 +115,27 @@ class MarkdownGraphApp:
         self.max_node_scale = 1.9
         self.min_out_degree = 0
         self.max_out_degree = 0
-        self.centering_strength = 0.002
         self.repulsion_strength = 4200.0
         self.spring_strength = 0.02
         self.spring_length = 105.0
-        self.drag = 0.86
-        self.damping_strength = 0.16
+        # Directed attraction: pull a linked-to node toward the note that links to it.
+        self.incoming_spring_strength = 0.018
+        self.incoming_spring_length = 55.0
+        self.spring_deadzone = 2.5
+        self.max_link_distance = 230.0
+        self.overstretch_strength = 0.22
+        self.hard_link_distance = 210.0
+        self.small_to_big_strength = 0.09
+        self.small_to_big_length = 120.0
+        self.big_node_threshold = 0.62
+        self.big_center_strength = 0.03
+        self.drag = 0.72
+        self.damping_strength = 1.2
         self.max_speed = 8.0
+        self.sleep_speed = 0.03
+        self.sleep_force = 0.06
+        self.max_graph_radius = 460.0
+        self.boundary_strength = 0.02
         self.dt = 1.0
         self.sim_steps_per_frame = 8
         self.rescan_interval_ms = 5000
@@ -521,6 +535,9 @@ class MarkdownGraphApp:
             return
 
         forces = [[0.0, 0.0] for _ in range(n)]
+        node_radii = [self._node_world_radius(node) for node in self.nodes]
+        min_radius = min(node_radii)
+        max_radius = max(node_radii)
 
         for i in range(n):
             ni = self.nodes[i]
@@ -540,20 +557,108 @@ class MarkdownGraphApp:
                 forces[j][0] += rx
                 forces[j][1] += ry
 
+        # Size hierarchy force: smaller nodes drift toward larger ones.
+        for i in range(n):
+            for j in range(i + 1, n):
+                ri = node_radii[i]
+                rj = node_radii[j]
+                if abs(ri - rj) < 0.25:
+                    continue
+                if ri < rj:
+                    small_idx, big_idx = i, j
+                    small_r, big_r = ri, rj
+                else:
+                    small_idx, big_idx = j, i
+                    small_r, big_r = rj, ri
+
+                small = self.nodes[small_idx]
+                big = self.nodes[big_idx]
+                dx = big.pos[0] - small.pos[0]
+                dy = big.pos[1] - small.pos[1]
+                dist = math.sqrt(dx * dx + dy * dy) + 0.001
+                stretch = dist - self.small_to_big_length
+                if stretch <= 0.0:
+                    continue
+
+                fx = self.small_to_big_strength * stretch * (dx / dist)
+                fy = self.small_to_big_strength * stretch * (dy / dist)
+                small_mass = max(8.0, small_r)
+                big_mass = max(12.0, big_r * 2.4)
+                forces[small_idx][0] += fx / small_mass
+                forces[small_idx][1] += fy / small_mass
+                forces[big_idx][0] -= fx / big_mass
+                forces[big_idx][1] -= fy / big_mass
+
+        spring_pairs: set[tuple[int, int]] = set()
         for src in self.nodes:
             i = self.node_index[src.key]
             for dst_key in src.links:
                 j = self.node_index.get(dst_key)
-                if j is None or j <= i:
+                if j is None:
                     continue
+                a, b = (i, j) if i < j else (j, i)
+                if (a, b) in spring_pairs:
+                    continue
+                spring_pairs.add((a, b))
                 dst = self.nodes[j]
                 dx = dst.pos[0] - src.pos[0]
                 dy = dst.pos[1] - src.pos[1]
                 dist = math.sqrt(dx * dx + dy * dy) + 0.001
                 stretch = dist - self.spring_length
+                if stretch <= self.spring_deadzone:
+                    continue
                 fx = self.spring_strength * stretch * (dx / dist)
                 fy = self.spring_strength * stretch * (dy / dist)
 
+                forces[i][0] += fx
+                forces[i][1] += fy
+                forces[j][0] -= fx
+                forces[j][1] -= fy
+
+        for src in self.nodes:
+            i = self.node_index[src.key]
+            for dst_key in src.links:
+                j = self.node_index.get(dst_key)
+                if j is None:
+                    continue
+                dst = self.nodes[j]
+                dx = src.pos[0] - dst.pos[0]
+                dy = src.pos[1] - dst.pos[1]
+                dist = math.sqrt(dx * dx + dy * dy) + 0.001
+                stretch = dist - self.incoming_spring_length
+                if stretch <= self.spring_deadzone:
+                    continue
+                fx = self.incoming_spring_strength * stretch * (dx / dist)
+                fy = self.incoming_spring_strength * stretch * (dy / dist)
+
+                # Pull the destination toward the source note that contains the link.
+                forces[j][0] += fx
+                forces[j][1] += fy
+                # Equal-and-opposite reaction prevents whole-graph drift.
+                forces[i][0] -= fx
+                forces[i][1] -= fy
+
+        # Strong guardrail: linked nodes cannot drift too far apart.
+        overstretch_pairs: set[tuple[int, int]] = set()
+        for src in self.nodes:
+            i = self.node_index[src.key]
+            for dst_key in src.links:
+                j = self.node_index.get(dst_key)
+                if j is None:
+                    continue
+                a, b = (i, j) if i < j else (j, i)
+                if (a, b) in overstretch_pairs:
+                    continue
+                overstretch_pairs.add((a, b))
+                dst = self.nodes[j]
+                dx = dst.pos[0] - src.pos[0]
+                dy = dst.pos[1] - src.pos[1]
+                dist = math.sqrt(dx * dx + dy * dy) + 0.001
+                overflow = dist - self.max_link_distance
+                if overflow <= 0.0:
+                    continue
+                fx = self.overstretch_strength * overflow * (dx / dist)
+                fy = self.overstretch_strength * overflow * (dy / dist)
                 forces[i][0] += fx
                 forces[i][1] += fy
                 forces[j][0] -= fx
@@ -563,9 +668,24 @@ class MarkdownGraphApp:
             if node.key == self.selected_node:
                 continue
 
-            forces[i][0] += (-node.pos[0]) * self.centering_strength
-            forces[i][1] += (-node.pos[1]) * self.centering_strength
-            # Explicit velocity damping force for additional stabilization.
+            # Big nodes act as anchors and are pulled to center.
+            if max_radius > min_radius:
+                size_t = (node_radii[i] - min_radius) / (max_radius - min_radius)
+            else:
+                size_t = 1.0
+            if size_t >= self.big_node_threshold:
+                forces[i][0] += (-node.pos[0]) * self.big_center_strength * size_t
+                forces[i][1] += (-node.pos[1]) * self.big_center_strength * size_t
+
+            # Soft boundary: only pull inward when a node drifts too far.
+            r = math.hypot(node.pos[0], node.pos[1])
+            if r > self.max_graph_radius:
+                overflow = r - self.max_graph_radius
+                pull = self.boundary_strength * overflow
+                forces[i][0] += -(node.pos[0] / r) * pull
+                forces[i][1] += -(node.pos[1] / r) * pull
+
+            # Explicit strong velocity damping for stabilization.
             forces[i][0] += -node.vel[0] * self.damping_strength
             forces[i][1] += -node.vel[1] * self.damping_strength
             force_mag = math.hypot(forces[i][0], forces[i][1])
@@ -582,9 +702,42 @@ class MarkdownGraphApp:
             if speed > self.max_speed:
                 node.vel[0] = node.vel[0] / speed * self.max_speed
                 node.vel[1] = node.vel[1] / speed * self.max_speed
+                speed = self.max_speed
+
+            if force_mag < self.sleep_force and speed < self.sleep_speed:
+                node.vel[0] = 0.0
+                node.vel[1] = 0.0
 
             node.pos[0] += node.vel[0]
             node.pos[1] += node.vel[1]
+
+        # Hard cap: linked nodes cannot remain farther apart than this distance.
+        hard_pairs: set[tuple[int, int]] = set()
+        for src in self.nodes:
+            i = self.node_index[src.key]
+            for dst_key in src.links:
+                j = self.node_index.get(dst_key)
+                if j is None:
+                    continue
+                a, b = (i, j) if i < j else (j, i)
+                if (a, b) in hard_pairs:
+                    continue
+                hard_pairs.add((a, b))
+                ni = self.nodes[a]
+                nj = self.nodes[b]
+                dx = nj.pos[0] - ni.pos[0]
+                dy = nj.pos[1] - ni.pos[1]
+                dist = math.sqrt(dx * dx + dy * dy) + 0.001
+                if dist <= self.hard_link_distance:
+                    continue
+                excess = dist - self.hard_link_distance
+                ux = dx / dist
+                uy = dy / dist
+                shift = excess * 0.5
+                ni.pos[0] += ux * shift
+                ni.pos[1] += uy * shift
+                nj.pos[0] -= ux * shift
+                nj.pos[1] -= uy * shift
 
     def _redraw(self) -> None:
         edge_width = max(1.0, min(2.4, self.zoom * 1.2))
